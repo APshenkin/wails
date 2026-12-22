@@ -17,6 +17,11 @@ import (
 const (
 	mcpScreenshotMaxSize   = 1568
 	mcpScreenshotMaxPixels = 1_150_000
+	mcpScreenshotAttempts  = 3
+
+	mcpRunningAnimationsJS = `const running = () => (document.getAnimations?.() ?? []).filter((a) =>
+			a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime));
+		`
 )
 
 type mcpRect struct {
@@ -549,8 +554,10 @@ func (m *mcpServer) registerTools() {
 				"pixel per CSS pixel; pass a selector to see one element in Retina detail. Before capturing " +
 				"it hides the MCP cursor and waits up to 1 s for running animations to finish. A text item " +
 				"after the image gives its width and height, scale (image pixels per CSS pixel), the CSS x/y " +
-				"of its top-left corner, and settled=false when an animation was still running: image point " +
-				"(px, py) is CSS (x + px / scale, y + py / scale). " +
+				"of its top-left corner, settled=false when an animation was still running, and " +
+				"composited=false when the window was covered or minimized, or macOS is older than 14.4: such " +
+				"an image has no backdrop-filter blur, so content behind a glass surface looks sharp there. " +
+				"Image point (px, py) is CSS (x + px / scale, y + py / scale). " +
 				"Use screenshot_dom when a structural outline is enough.",
 			Schema: mcpObjectSchema(nil, map[string]any{
 				"selector": mcpProp("string", "CSS selector of the element to capture. The first match is scrolled "+
@@ -604,7 +611,9 @@ func (m *mcpServer) mcpScreenshot(args map[string]any) (any, error) {
 		Settled       bool     `json:"settled"`
 		Clip          *mcpRect `json:"clip"`
 	}
-	err = m.evalInto(window, fmt.Sprintf(`
+	defer m.eval(window, "mcp.hideCursorFor(0);", 2*time.Second)
+
+	prepare := fmt.Sprintf(`
 		const selector = %s;
 		const el = selector ? document.querySelector(selector) : null;
 		if (selector && !el) throw new Error('no element matches selector: ' + selector);
@@ -616,12 +625,15 @@ func (m *mcpServer) mcpScreenshot(args map[string]any) (any, error) {
 			new Promise((resolve) => setTimeout(resolve, 100)),
 		]);
 
-		const running = () => (document.getAnimations?.() ?? []).filter((a) =>
-			a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime));
-		await Promise.race([
-			Promise.allSettled(running().map((a) => a.finished)),
-			new Promise((resolve) => setTimeout(resolve, 1000)),
-		]);
+		`+mcpRunningAnimationsJS+`
+		const deadline = performance.now() + 1000;
+		while (running().length && performance.now() < deadline) {
+			await Promise.race([
+				Promise.allSettled(running().map((a) => a.finished)).then(() =>
+					new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))),
+				new Promise((resolve) => setTimeout(resolve, deadline - performance.now())),
+			]);
+		}
 
 		const view = { viewportWidth: innerWidth, settled: running().length === 0 };
 		if (!el) return view;
@@ -631,22 +643,40 @@ func (m *mcpServer) mcpScreenshot(args map[string]any) (any, error) {
 		const right = Math.min(innerWidth, r.right), bottom = Math.min(innerHeight, r.bottom);
 		if (right <= x || bottom <= y) throw new Error('element has no visible area: ' + selector);
 		return { ...view, clip: { x, y, width: right - x, height: bottom - y } };`,
-		strconv.Quote(selector), (timeout+3*time.Second).Milliseconds()), timeout+time.Second, &view)
-	defer m.eval(window, "mcp.hideCursorFor(0);", 2*time.Second)
-	if err != nil {
-		return nil, err
-	}
+		strconv.Quote(selector), (timeout + 3*time.Second).Milliseconds())
 
 	var clip mcpRect
-	cssWidth := view.ViewportWidth
-	if view.Clip != nil {
-		clip = *view.Clip
-		cssWidth = clip.Width
-	}
+	var cssWidth float64
+	var data []byte
+	var composited bool
 
-	data, err := mcpCaptureWindow(window, clip, scale, maxSize, maxPixels, timeout)
-	if err != nil {
-		return nil, err
+	// A composited capture shows animations mid-flight: one that started after the wait above needs a new capture.
+	for attempt := 0; attempt < mcpScreenshotAttempts; attempt++ {
+		view.Clip = nil
+		if err := m.evalInto(window, prepare, timeout+time.Second, &view); err != nil {
+			return nil, err
+		}
+
+		clip, cssWidth = mcpRect{}, view.ViewportWidth
+		if view.Clip != nil {
+			clip = *view.Clip
+			cssWidth = clip.Width
+		}
+
+		data, composited, err = mcpCaptureWindow(window, clip, scale, maxSize, maxPixels, timeout)
+		if err != nil {
+			return nil, err
+		}
+		if !composited || !view.Settled {
+			break
+		}
+
+		if err := m.evalInto(window, mcpRunningAnimationsJS+"return running().length === 0;", timeout, &view.Settled); err != nil {
+			return nil, err
+		}
+		if view.Settled {
+			break
+		}
 	}
 
 	config, err := png.DecodeConfig(bytes.NewReader(data))
@@ -655,13 +685,14 @@ func (m *mcpServer) mcpScreenshot(args map[string]any) (any, error) {
 	}
 
 	caption, err := json.Marshal(struct {
-		Width   int     `json:"width"`
-		Height  int     `json:"height"`
-		Scale   float64 `json:"scale"`
-		X       float64 `json:"x"`
-		Y       float64 `json:"y"`
-		Settled bool    `json:"settled"`
-	}{config.Width, config.Height, math.Round(float64(config.Width)/cssWidth*1000) / 1000, clip.X, clip.Y, view.Settled})
+		Width      int     `json:"width"`
+		Height     int     `json:"height"`
+		Scale      float64 `json:"scale"`
+		X          float64 `json:"x"`
+		Y          float64 `json:"y"`
+		Settled    bool    `json:"settled"`
+		Composited bool    `json:"composited"`
+	}{config.Width, config.Height, math.Round(float64(config.Width)/cssWidth*1000) / 1000, clip.X, clip.Y, view.Settled, composited})
 	if err != nil {
 		return nil, err
 	}
